@@ -32,14 +32,14 @@ spec:
       initContainers:
         # Seed the volume with the product images baked into the image; -n keeps uploaded ones
         - name: seed-images
-          image: ghcr.io/raivor/pennsplus-api:main-0000000-20260101000000 # {"$imagepolicy": "pennsplus:pennsplus-api"}
+          image: ghcr.io/raivor/pennsplus-api:main-6e8618c-20261128133737 # {"$imagepolicy": "pennsplus:pennsplus-api"}
           command: ["sh", "-c", "cp -rn /app/wwwroot/images/. /seed/"]
           volumeMounts:
             - name: images
               mountPath: /seed
       containers:
         - name: api
-          image: ghcr.io/raivor/pennsplus-api:main-0000000-20260101000000 # {"$imagepolicy": "pennsplus:pennsplus-api"}
+          image: ghcr.io/raivor/pennsplus-api:main-6e8618c-20261128133737 # {"$imagepolicy": "pennsplus:pennsplus-api"}
           env:
             - name: ASPNETCORE_ENVIRONMENT
               value: Production
