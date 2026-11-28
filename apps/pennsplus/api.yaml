@@ -1,0 +1,89 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: api-images
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pennsplus-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pennsplus-api
+  template:
+    metadata:
+      labels:
+        app: pennsplus-api
+    spec:
+      imagePullSecrets:
+        - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1654
+        fsGroup: 1654
+      initContainers:
+        # Seed the volume with the product images baked into the image; -n keeps uploaded ones
+        - name: seed-images
+          image: ghcr.io/raivor/pennsplus-api:main-0000000-20260101000000 # {"$imagepolicy": "pennsplus:pennsplus-api"}
+          command: ["sh", "-c", "cp -rn /app/wwwroot/images/. /seed/"]
+          volumeMounts:
+            - name: images
+              mountPath: /seed
+      containers:
+        - name: api
+          image: ghcr.io/raivor/pennsplus-api:main-0000000-20260101000000 # {"$imagepolicy": "pennsplus:pennsplus-api"}
+          env:
+            - name: ASPNETCORE_ENVIRONMENT
+              value: Production
+            - name: Cors__AllowedOrigins
+              value: https://pennsplus.rs,https://www.pennsplus.rs
+          envFrom:
+            # ConnectionStrings__Default, TokenConfiguration__Secret
+            - secretRef:
+                name: pennsplus-api
+          ports:
+            - containerPort: 8080
+          startupProbe:
+            tcpSocket:
+              port: 8080
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 768Mi
+          volumeMounts:
+            - name: images
+              mountPath: /app/wwwroot/images
+      volumes:
+        - name: images
+          persistentVolumeClaim:
+            claimName: api-images
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pennsplus-api
+spec:
+  selector:
+    app: pennsplus-api
+  ports:
+    - port: 80
+      targetPort: 8080

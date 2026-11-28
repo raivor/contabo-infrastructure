@@ -1,0 +1,9 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfvars
+*.agekey
+age.agekey
+secrets.enc.yaml.dec
+.DS_Store
+terraform/secrets.env

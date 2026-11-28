@@ -1,0 +1,75 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: mysql-backup
+spec:
+  schedule: "30 2 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: mysql-backup
+        spec:
+          restartPolicy: OnFailure
+          initContainers:
+            - name: dump
+              image: mysql:8.4
+              command:
+                - bash
+                - -c
+                - |
+                  set -euo pipefail
+                  mysqldump -h mysql -uroot --single-transaction --routines --triggers \
+                    --databases "$MYSQL_DATABASE" | gzip > /backup/pennsplus-$(date +%F).sql.gz
+              env:
+                - name: MYSQL_PWD
+                  valueFrom:
+                    secretKeyRef:
+                      name: mysql
+                      key: MYSQL_ROOT_PASSWORD
+                - name: MYSQL_DATABASE
+                  valueFrom:
+                    secretKeyRef:
+                      name: mysql
+                      key: MYSQL_DATABASE
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
+          containers:
+            - name: upload
+              image: rclone/rclone:1.68
+              command:
+                - sh
+                - -c
+                - |
+                  set -e
+                  rclone copy /backup contabo:pennsplus-backups/mysql
+                  rclone delete --min-age 14d contabo:pennsplus-backups/mysql
+                  rclone sync /images contabo:pennsplus-backups/images
+              env:
+                - name: RCLONE_CONFIG_CONTABO_TYPE
+                  value: s3
+                - name: RCLONE_CONFIG_CONTABO_PROVIDER
+                  value: Other
+                - name: RCLONE_CONFIG_CONTABO_FORCE_PATH_STYLE
+                  value: "true"
+              envFrom:
+                # RCLONE_CONFIG_CONTABO_ENDPOINT, _ACCESS_KEY_ID, _SECRET_ACCESS_KEY
+                - secretRef:
+                    name: backup-s3
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
+                - name: images
+                  mountPath: /images
+                  readOnly: true
+          volumes:
+            - name: backup
+              emptyDir: {}
+            - name: images
+              persistentVolumeClaim:
+                claimName: api-images

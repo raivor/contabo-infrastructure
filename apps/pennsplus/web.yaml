@@ -1,0 +1,46 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pennsplus-web
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pennsplus-web
+  template:
+    metadata:
+      labels:
+        app: pennsplus-web
+    spec:
+      imagePullSecrets:
+        - name: ghcr-pull
+      containers:
+        - name: web
+          image: ghcr.io/raivor/pennsplus-web:main-0000000-20260101000000 # {"$imagepolicy": "pennsplus:pennsplus-web"}
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pennsplus-web
+spec:
+  selector:
+    app: pennsplus-web
+  ports:
+    - port: 80
+      targetPort: 8080
