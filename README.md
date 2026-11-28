@@ -8,7 +8,23 @@ terraform/cluster/         Flux bootstrap and the SOPS age key secret (separate 
 clusters/prod/             Flux Kustomizations (bootstrap writes flux-system/ here)
 infrastructure/            cert-manager, Traefik config, Let's Encrypt issuer
 apps/pennsplus/            MySQL, API, web, ingresses, backups, image automation
+scripts/                   create-secrets.sh (encrypted secrets), migrate-data.sh (old DB + images -> cluster)
 ```
+
+Stack: one Contabo Cloud VPS (6 vCPU / 12 GB / ~200 GB, Ubuntu 24.04) running single-node k3s with Traefik (ingress), cert-manager (Let's Encrypt, HTTP-01), MySQL 8.4 as a StatefulSet, the .NET API and the React web app. Flux deploys from this repo; Flux image automation commits new image tags after CI builds them.
+
+## Order of operations (cheat sheet)
+
+1. Fill `terraform/secrets.env`, create the server (section 1).
+2. Fetch the kubeconfig (2).
+3. `age-keygen`, `scripts/create-secrets.sh`, commit and push (3).
+4. `terraform apply` in `terraform/cluster` (Flux) (4).
+5. Push the app repos so GitHub Actions builds `ghcr.io/raivor/pennsplus-api|web` (see "Deploying a new version").
+6. Migrate data (6), then switch DNS (5), then verify (7).
+
+Prerequisites on your machine: `terraform` (>= 1.5), `kubectl`, `flux`, `sops`, `age`, `openssl`, `mysql`/`mysqldump` clients, `dig`, `curl`. `brew install terraform kubectl fluxcd/tap/flux sops age mysql-client`.
+
+GitHub Actions in both app repos (`.github/workflows/docker.yml`) build and push the images on every push to `main`.
 
 ## Secrets you need to provide
 
@@ -22,7 +38,7 @@ Nothing secret is stored in git. Terraform reads `TF_VAR_*` environment variable
 | `TF_VAR_image_id` | `cntb get images` (Ubuntu 24.04) | Terraform |
 | `TF_VAR_ssh_public_key`, `TF_VAR_admin_cidr` | Defaulted in `secrets.env.example` to your `~/.ssh/id_ed25519.pub` and current public IP | Terraform |
 | age key `age.agekey` | `age-keygen -o age.agekey` (keep it safe, losing it means regenerating the secrets) | SOPS, Flux |
-| `TF_VAR_github_token` | GitHub PAT (classic) with `repo` scope | Flux bootstrap, image update commits |
+| `TF_VAR_github_token` | Fine-grained GitHub PAT limited to this one repo, permission Contents: read/write | Flux bootstrap, image update commits |
 | `GHCR_USER`, `GHCR_TOKEN` | GitHub PAT (classic) with `read:packages` | image pulls and Flux image scanning |
 | `B2_BUCKET`, `B2_KEY_ID`, `B2_APP_KEY` (optional) | Backblaze B2 bucket and an application key limited to it | monthly off-site backup |
 
@@ -41,6 +57,12 @@ terraform init && terraform apply
 
 State is local and holds credentials; back it up.
 
+If the VPS was ordered in the Contabo panel instead of created by Terraform, import it first: `terraform import contabo_instance.node <instanceId>`. The instance id is `2` plus the vmi number (vmi3795204 is `203795204`). Never import or touch the old server.
+
+After the server exists, do not re-apply `terraform/` casually: a changed `user_data` (cloud-init) shows up in the plan and reinstalls the VPS. `admin_cidr` is only used by cloud-init on first boot, so a stale value there is harmless.
+
+Login user is `ubuntu` with your SSH key (`admin` does not exist); password login is disabled by `/etc/ssh/sshd_config.d/00-hardening.conf`.
+
 ## 2. Kubeconfig
 
 ```bash
@@ -49,14 +71,23 @@ ssh ubuntu@$IP sudo cat /etc/rancher/k3s/k3s.yaml | sed "s/127.0.0.1/$IP/" > ~/.
 export KUBECONFIG=~/.kube/contabo.yaml
 ```
 
+k3s names the cluster, user and context `default`. Rename all three (edit the file) to `contabo-cluster`, so merging it with other kubeconfigs does not clash. To have the context in every terminal (Warp, VS Code, ...) add `export KUBECONFIG=~/.kube/config:~/.kube/contabo.yaml` to `~/.zshrc` and open a new terminal, or merge it into `~/.kube/config` with `kubectl config view --flatten`. Terraform reads `~/.kube/contabo.yaml` and its current context.
+
+Always pass the context (`kubectl --context contabo-cluster ...`, `flux --context contabo-cluster ...`) when your default context is another cluster, for example a work AKS.
+
+Port 6443 is only open to the IPs allowed in ufw. If `kubectl` times out after your public IP changed: `ssh ubuntu@<ip> sudo ufw allow from <your-ip> to any port 6443 proto tcp`. Alternative without a firewall rule: `ssh -L 6443:127.0.0.1:6443 ubuntu@<ip>` and point the kubeconfig `server:` at `https://127.0.0.1:6443`.
+
 ## 3. Encrypted secrets
 
 ```bash
 cd ..                                          # repo root
 age-keygen -o age.agekey
-GHCR_USER=raivor GHCR_TOKEN=... ./scripts/create-secrets.sh
+read -rs GHCR_TOKEN && export GHCR_TOKEN        # paste at the silent prompt; never type tokens inline
+GHCR_USER=raivor ./scripts/create-secrets.sh    # optional: B2_BUCKET, B2_KEY_ID, B2_APP_KEY
 git add -A && git commit -m "Add encrypted secrets" && git push   # the GitHub repo must exist
 ```
+
+Run it as a script (`./scripts/...` or `bash`), not with `sh`. `age.agekey` and `terraform/secrets.env` are gitignored; keep a copy of `age.agekey` in a password manager, without it the secrets cannot be decrypted.
 
 The script refuses to overwrite existing secrets, because regenerating would change the DB passwords. Requires `sops`, `age` and `openssl` (`brew install sops age`).
 
@@ -71,15 +102,134 @@ Installs Flux (with image automation) pointed at `clusters/prod`, commits `flux-
 
 ## 5. DNS
 
-Point `pennsplus.rs`, `www.pennsplus.rs` and `api.pennsplus.rs` at the server IP once the data is migrated (lower the TTL beforehand).
+Point `pennsplus.rs`, `www.pennsplus.rs` and `api.pennsplus.rs` (A records) at the server IP once the data is migrated. Lower the TTL to 300 s beforehand, and remove AAAA records that still point to the old server.
+
+Certificates use the HTTP-01 challenge, so they can only be issued after DNS points at the new server. Expect a few minutes of certificate warnings after the switch. To retry immediately: `kubectl --context contabo-cluster -n pennsplus delete challenge --all`, then `kubectl --context contabo-cluster -n pennsplus get certificate -w` until both are `READY=True`.
+
+Order for a clean cutover: put the old site in maintenance (or stop the old API), run the final `migrate-data.sh all` (the images step needs `api.pennsplus.rs` to still point to the old server), then switch DNS. Keep the old server for a few days as a fallback.
 
 ## 6. Data migration
 
+Run from your machine, no SSH to the old server. The old MySQL must accept connections from your IP. The dump is kept in `~/pennsplus-migration/` (customer data, keep it out of git).
+
 ```bash
-# old server
-mysqldump --single-transaction --routines --triggers --databases pennsplus_v2 | gzip > dump.sql.gz
-# new cluster
-gunzip -c dump.sql.gz | kubectl -n pennsplus exec -i mysql-0 -- sh -c 'mysql -uroot -p"$MYSQL_ROOT_PASSWORD"'
-# product images uploaded since the last deploy (init container only seeds what is in git)
-kubectl -n pennsplus cp ./images pennsplus-api-<pod>:/app/wwwroot/images
+read -rs OLD_DB_PASSWORD && export OLD_DB_PASSWORD   # paste at the silent prompt
+export OLD_DB_HOST=144.91.114.36 OLD_DB_USER=<user>
+./scripts/migrate-data.sh db
+# images uploaded since the last deploy: fetched over HTTP from the old API, only new/changed ones are copied (needs the api pod running)
+OLD_API_URL=https://api.pennsplus.rs ./scripts/migrate-data.sh images
 ```
+
+Use the old server's IP for `OLD_DB_HOST` (not a hostname that will move with DNS). `host:port` also works. Images are not in the database; the script reads the item codes from the new DB and downloads `/images/<code>.jpg`, skipping files identical to the ones already baked into the API image.
+
+## 7. Verify
+
+```bash
+kubectl --context contabo-cluster -n pennsplus get pods,ingress,certificate
+flux --context contabo-cluster get kustomizations
+dig +short pennsplus.rs api.pennsplus.rs            # new IP
+curl -sI https://pennsplus.rs | head -3
+curl -sI https://api.pennsplus.rs/images/1000.jpg | head -3
+```
+
+If `curl` still reaches the old server while `dig` shows the new IP, the OS DNS cache is stale: `sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder` (and restart the browser).
+
+## 8. Day-2 operations
+
+**Deploying a new version:** push to `main` in an app repo. GitHub Actions builds `ghcr.io/raivor/pennsplus-api|web:main-<sha>-<timestamp>`; Flux (scans every 5 min) commits the newest tag into `apps/pennsplus/*.yaml`, then rolls it out. `git pull` this repo afterwards, since Flux pushes commits. Roll back by reverting that Flux commit.
+
+**Connecting to the database:** see the next subsection. **Logs:** `kubectl --context contabo-cluster -n pennsplus logs deploy/pennsplus-api`.
+
+### Connecting to the database
+
+MySQL is not exposed to the internet: the service is cluster-internal and a NetworkPolicy limits who may reach it. You get in through kubectl, which tunnels over the Kubernetes API (port 6443, see section 2).
+
+| | Value |
+|---|---|
+| Host | `127.0.0.1` (use this, not `localhost`; the latter makes MySQL clients try a Unix socket) |
+| Port | `3307` (the local end of the tunnel; any free port works) |
+| Schema | `pennsplus_v2` |
+| Users | `root` (admin) and `pennsplus` (the app user, full rights on `pennsplus_v2`, no admin rights) |
+| Passwords | in the cluster secret `mysql`: `MYSQL_ROOT_PASSWORD`, `MYSQL_PASSWORD` (the app user's) |
+
+**1. Open the tunnel** in its own terminal and leave it running (Ctrl-C closes it; restart it if the pod restarts or the network drops):
+
+```bash
+kubectl --context contabo-cluster -n pennsplus port-forward svc/mysql 3307:3306
+```
+
+**2. Copy a password to the clipboard** without printing it (swap the key for the app user). It prints nothing when it works; paste with Cmd-V, or check with `pbpaste | wc -c` (32):
+
+```bash
+kubectl --context contabo-cluster -n pennsplus get secret mysql \
+  -o jsonpath='{.data.MYSQL_ROOT_PASSWORD}' | base64 -d | pbcopy       # app user: MYSQL_PASSWORD
+```
+
+**3a. MySQL Workbench** (also TablePlus, DBeaver, Sequel Ace): `+` next to "MySQL Connections", Connection Method "Standard (TCP/IP)", Hostname `127.0.0.1`, Port `3307`, Username `root`, "Store in Keychain" and paste the password, Default Schema `pennsplus_v2`, then "Test Connection". MySQL 8.4 uses `caching_sha2_password`, which any recent Workbench supports.
+
+**3b. Command line** with the local client:
+
+```bash
+MYSQL_PWD="$(kubectl --context contabo-cluster -n pennsplus get secret mysql -o jsonpath='{.data.MYSQL_ROOT_PASSWORD}' | base64 -d)" \
+  mysql -h 127.0.0.1 -P 3307 -uroot pennsplus_v2
+```
+
+**3c. No tunnel needed**, a shell inside the pod (root password comes from the pod's environment):
+
+```bash
+kubectl --context contabo-cluster -n pennsplus exec -it mysql-0 -- \
+  sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot pennsplus_v2'
+```
+
+Notes:
+- This is the production database. Prefer `pennsplus` or a read-only habit for looking around; changes made as `root` in Workbench take effect immediately, and there is only the nightly dump to go back to.
+- The tunnel only listens on `127.0.0.1`; nothing is opened to the network, and no firewall change is needed beyond the 6443 access that kubectl already uses.
+- Connection refused or timeouts: check that the `port-forward` terminal is still running, that `kubectl --context contabo-cluster get nodes` works (6443 firewall, section 2), and that `mysql-0` is `Running`.
+- `Access denied`: wrong password or user; the secret values are generated once by `create-secrets.sh` and never change unless the secrets are regenerated.
+- Port already in use: pick another local port (`3308:3306`) and use it in the client.
+
+## 9. Backups and restore
+
+- Nightly 02:30: `mysqldump` to PVC `mysql-backups` as `/backup/pennsplus-YYYY-MM-DD.sql.gz`, 14 days kept.
+- Monthly on the 1st at 04:00: latest dump and `/images` copied to Backblaze B2 (needs the `B2_*` values in `create-secrets.sh`; otherwise it skips itself).
+- Run a backup now: `kubectl --context contabo-cluster -n pennsplus create job --from=cronjob/mysql-backup manual-backup-$(date +%s)`.
+- Restore a dump from your machine: `gunzip -c pennsplus-YYYY-MM-DD.sql.gz | kubectl --context contabo-cluster -n pennsplus exec -i mysql-0 -- sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot'`.
+- The backup PVC lives on the same node as the data. Without B2, losing the node loses the backups too.
+
+## FAQ and troubleshooting
+
+**How do I get the Contabo API credentials?** Client id and secret are on https://my.contabo.com/api/details. The API user is your Contabo login email and the API password is your Contabo account password; there is no separate API password.
+
+**How do I find `product_id`, `image_id` and the instance id?** The API cannot list product ids; use https://contabo.com/en/product-list/?show_ids=true (V154 = Cloud VPS 6, 6 vCPU / 12 GB). Image ids: `cntb get images` (Ubuntu 24.04). Instance id is `2` + vmi number.
+
+**`terraform apply` returns 400 on `contabo_secret.ssh`.** `TF_VAR_ssh_public_key` is empty. Re-run `source terraform/secrets.env` in that terminal.
+
+**`ssh admin@...` is denied.** The user is `ubuntu`.
+
+**SSH accepts passwords.** Another sshd config file loaded first. The hardening file must be named `00-hardening.conf` so it wins; check with `sudo sshd -T | grep passwordauthentication`.
+
+**k3s is stuck `activating` and the kubeconfig is empty after the first boot.** Zero-byte state files from the first start. Only on a fresh node with nothing deployed: `sudo systemctl stop k3s && sudo rm -rf /var/lib/rancher/k3s/server && sudo systemctl start k3s`.
+
+**`kubectl` times out.** Your public IP changed and ufw only allows the old one on 6443 (see section 2).
+
+**`git push` is forbidden.** The remote uses the wrong SSH identity (work key). This machine uses a host alias in `~/.ssh/config`: `git remote set-url <remote> git@github-personal:raivor/contabo-infrastructure.git`.
+
+**`create-secrets.sh` fails with "no matching creation rules found".** Fixed in the script (`--filename-override`). If it left a partial `apps/pennsplus/secrets/*.enc.yaml` behind, delete that folder before re-running, because the script refuses to overwrite existing secrets.
+
+**I pasted a token into a terminal or chat.** Revoke and recreate it. Use `read -rs VAR && export VAR` for tokens and passwords so they never end up in history.
+
+**`sh scripts/migrate-data.sh` gives `syntax error near unexpected token '<'`.** It needs bash: run `./scripts/migrate-data.sh`.
+
+**`mysqldump: Unknown MySQL server host 'host:3306'`.** Older script versions did not accept `host:port`; use a bare host and `OLD_DB_PORT`. If the host resolves but times out, the old MySQL does not allow remote connections from your IP.
+
+**The images step seems to hang.** It downloads one file per item and prints progress every 50 items; wait or watch for the counter.
+
+**`tar: Cannot utime` / `Cannot change mode` during the image upload.** The pod's tar cannot chmod the volume root; the script uploads a file list instead of `.` to avoid it.
+
+**Certificates stay `READY=False`.** DNS does not point at the new server yet (check `kubectl -n pennsplus describe challenge`: `wrong status code '404'` means the request still reaches the old server). Fix DNS, then delete the challenges to retry.
+
+**A pod shows `ImagePullBackOff`.** The images do not exist yet (CI has not run) or the `ghcr-pull` token lacks `read:packages`. Check the GitHub Actions run and the package visibility.
+
+**Flux kustomization failing with a decryption error.** The `sops-age` secret in `flux-system` does not match the age key used to encrypt: re-run `terraform apply` in `terraform/cluster` with the right `age.agekey`.
+
+**Where is the Terraform state and what if I lose it?** Locally in `terraform/terraform.tfstate` and `terraform/cluster/terraform.tfstate` (gitignored, hold credentials). Back them up. If lost, the server can be re-imported with `terraform import`, and Flux is idempotent to re-bootstrap.
