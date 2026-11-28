@@ -24,7 +24,9 @@ Nothing secret is stored in git. Terraform reads `TF_VAR_*` environment variable
 | age key `age.agekey` | `age-keygen -o age.agekey` (keep it safe, losing it means regenerating the secrets) | SOPS, Flux |
 | `TF_VAR_github_token` | GitHub PAT (classic) with `repo` scope | Flux bootstrap, image update commits |
 | `GHCR_USER`, `GHCR_TOKEN` | GitHub PAT (classic) with `read:packages` | image pulls and Flux image scanning |
-| `S3_ACCESS_KEY`, `S3_SECRET_KEY` | Contabo Object Storage (ordered separately) credentials; create a bucket named `pennsplus-backups` | nightly backups |
+| `B2_BUCKET`, `B2_KEY_ID`, `B2_APP_KEY` (optional) | Backblaze B2 bucket and an application key limited to it | monthly off-site backup |
+
+Backups: a nightly `mysqldump` is kept for 14 days on the node (PVC `mysql-backups`). On the 1st of each month the latest dump and the product images are copied to Backblaze B2, if the three `B2_*` values were given to `create-secrets.sh`. Without them, the monthly job skips itself, and nothing survives losing the node.
 
 Generated for you by the script below, no input needed: MySQL root and app passwords, and the JWT signing secret.
 
@@ -52,7 +54,7 @@ export KUBECONFIG=~/.kube/contabo.yaml
 ```bash
 cd ..                                          # repo root
 age-keygen -o age.agekey
-GHCR_USER=raivor GHCR_TOKEN=... S3_ACCESS_KEY=... S3_SECRET_KEY=... ./scripts/create-secrets.sh
+GHCR_USER=raivor GHCR_TOKEN=... ./scripts/create-secrets.sh
 git add -A && git commit -m "Add encrypted secrets" && git push   # the GitHub repo must exist
 ```
 

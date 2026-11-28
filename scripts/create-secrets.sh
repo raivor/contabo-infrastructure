@@ -2,13 +2,12 @@
 # Generates SOPS-encrypted Kubernetes secrets in apps/pennsplus/secrets/.
 # Needs: sops, age, openssl, and the age key from README step 3.
 #
-#   GHCR_USER=raivor GHCR_TOKEN=... S3_ACCESS_KEY=... S3_SECRET_KEY=... ./scripts/create-secrets.sh
+#   GHCR_USER=raivor GHCR_TOKEN=... ./scripts/create-secrets.sh
+# Optional off-site backup to Backblaze B2: also set B2_BUCKET, B2_KEY_ID, B2_APP_KEY
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 : "${GHCR_USER:?GitHub username}" "${GHCR_TOKEN:?GitHub PAT with read:packages}"
-: "${S3_ACCESS_KEY:?Contabo Object Storage access key}" "${S3_SECRET_KEY:?Contabo Object Storage secret key}"
-S3_ENDPOINT="${S3_ENDPOINT:-https://eu2.contabostorage.com}"
 AGE_KEY_FILE="${AGE_KEY_FILE:-age.agekey}"
 OUT=apps/pennsplus/secrets
 
@@ -33,6 +32,7 @@ trap 'rm -f "$TMP"' EXIT
 encrypt() { # name, then the secret body from stdin
   cat > "$TMP"
   sops --encrypt --age "$RECIPIENT" --encrypted-regex '^(data|stringData)$' \
+    --filename-override "$OUT/$1.enc.yaml" \
     --input-type yaml --output-type yaml "$TMP" > "$OUT/$1.enc.yaml"
 }
 
@@ -68,25 +68,31 @@ stringData:
   .dockerconfigjson: '$DOCKERCONFIG'
 EOF
 
-encrypt backup-s3 <<EOF
+RESOURCES="  - mysql.enc.yaml
+  - pennsplus-api.enc.yaml
+  - ghcr-pull.enc.yaml"
+
+if [ -n "${B2_BUCKET:-}" ]; then
+  : "${B2_KEY_ID:?Backblaze application key id}" "${B2_APP_KEY:?Backblaze application key}"
+  encrypt backup-b2 <<EOF
 apiVersion: v1
 kind: Secret
 metadata:
-  name: backup-s3
+  name: backup-b2
 stringData:
-  RCLONE_CONFIG_CONTABO_ENDPOINT: "$S3_ENDPOINT"
-  RCLONE_CONFIG_CONTABO_ACCESS_KEY_ID: "$S3_ACCESS_KEY"
-  RCLONE_CONFIG_CONTABO_SECRET_ACCESS_KEY: "$S3_SECRET_KEY"
+  B2_BUCKET: "$B2_BUCKET"
+  RCLONE_CONFIG_B2_ACCOUNT: "$B2_KEY_ID"
+  RCLONE_CONFIG_B2_KEY: "$B2_APP_KEY"
 EOF
+  RESOURCES="$RESOURCES
+  - backup-b2.enc.yaml"
+fi
 
 cat > "$OUT/kustomization.yaml" <<EOF
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
-  - mysql.enc.yaml
-  - pennsplus-api.enc.yaml
-  - ghcr-pull.enc.yaml
-  - backup-s3.enc.yaml
+$RESOURCES
 EOF
 
 echo "Created $OUT. Commit and push it."

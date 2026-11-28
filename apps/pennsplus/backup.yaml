@@ -1,3 +1,13 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mysql-backups
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 10Gi
+---
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -15,7 +25,7 @@ spec:
             app: mysql-backup
         spec:
           restartPolicy: OnFailure
-          initContainers:
+          containers:
             - name: dump
               image: mysql:8.4
               command:
@@ -25,6 +35,7 @@ spec:
                   set -euo pipefail
                   mysqldump -h mysql -uroot --single-transaction --routines --triggers \
                     --databases "$MYSQL_DATABASE" | gzip > /backup/pennsplus-$(date +%F).sql.gz
+                  find /backup -name 'pennsplus-*.sql.gz' -mtime +14 -delete
               env:
                 - name: MYSQL_PWD
                   valueFrom:
@@ -39,6 +50,29 @@ spec:
               volumeMounts:
                 - name: backup
                   mountPath: /backup
+          volumes:
+            - name: backup
+              persistentVolumeClaim:
+                claimName: mysql-backups
+---
+# Off-site copy; skips itself until the backup-b2 secret exists (create-secrets.sh with B2_* set)
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-offsite
+spec:
+  schedule: "0 4 1 * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: backup-offsite
+        spec:
+          restartPolicy: OnFailure
           containers:
             - name: upload
               image: rclone/rclone:1.68
@@ -46,30 +80,31 @@ spec:
                 - sh
                 - -c
                 - |
-                  set -e
-                  rclone copy /backup contabo:pennsplus-backups/mysql
-                  rclone delete --min-age 14d contabo:pennsplus-backups/mysql
-                  rclone sync /images contabo:pennsplus-backups/images
+                  set -eu
+                  if [ -z "${B2_BUCKET:-}" ]; then echo "B2 not configured, skipping"; exit 0; fi
+                  latest=$(ls -1t /backup/pennsplus-*.sql.gz | head -n 1)
+                  rclone copy "$latest" "b2:$B2_BUCKET/mysql"
+                  # copy, not sync: an empty /images must never wipe the remote
+                  rclone copy /images "b2:$B2_BUCKET/images"
               env:
-                - name: RCLONE_CONFIG_CONTABO_TYPE
-                  value: s3
-                - name: RCLONE_CONFIG_CONTABO_PROVIDER
-                  value: Other
-                - name: RCLONE_CONFIG_CONTABO_FORCE_PATH_STYLE
-                  value: "true"
+                - name: RCLONE_CONFIG_B2_TYPE
+                  value: b2
               envFrom:
-                # RCLONE_CONFIG_CONTABO_ENDPOINT, _ACCESS_KEY_ID, _SECRET_ACCESS_KEY
+                # B2_BUCKET, RCLONE_CONFIG_B2_ACCOUNT (key id), RCLONE_CONFIG_B2_KEY (application key)
                 - secretRef:
-                    name: backup-s3
+                    name: backup-b2
+                    optional: true
               volumeMounts:
                 - name: backup
                   mountPath: /backup
+                  readOnly: true
                 - name: images
                   mountPath: /images
                   readOnly: true
           volumes:
             - name: backup
-              emptyDir: {}
+              persistentVolumeClaim:
+                claimName: mysql-backups
             - name: images
               persistentVolumeClaim:
                 claimName: api-images
