@@ -16,7 +16,7 @@ spec:
         - name: ghcr-pull
       containers:
         - name: web
-          image: ghcr.io/raivor/pennsplus-web:main-0000000-20260101000000 # {"$imagepolicy": "pennsplus:pennsplus-web"}
+          image: ghcr.io/raivor/pennsplus-web:main-80f344e-20261128133607 # {"$imagepolicy": "pennsplus:pennsplus-web"}
           ports:
             - containerPort: 8080
           readinessProbe:
